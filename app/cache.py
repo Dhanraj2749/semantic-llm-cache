@@ -69,7 +69,7 @@ class SemanticCache:
         self.threshold = float(
             similarity_threshold
             if similarity_threshold is not None
-            else os.getenv("SIMILARITY_THRESHOLD", "0.92")
+            else os.getenv("SIMILARITY_THRESHOLD", "0.85")
         )
         self.ttl = int(
             ttl_seconds

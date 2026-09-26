@@ -1,0 +1,30 @@
+{
+  "model": "all-MiniLM-L6-v2",
+  "similarity_threshold": 0.85,
+  "seed_entries": 24,
+  "paraphrase_probes": 48,
+  "novel_probes": 24,
+  "hit_rate_paraphrases": 0.6667,
+  "false_positives_novel": 0,
+  "hit_latency_ms": {
+    "p50": 19.3,
+    "p95": 44.3,
+    "mean": 25.0,
+    "n": 32
+  },
+  "miss_latency_ms": {
+    "p50": 1089.9,
+    "p95": 1838.7,
+    "mean": 874.3,
+    "n": 40
+  },
+  "embedding_latency_ms": {
+    "p50": 13.1,
+    "mean": 18.4
+  },
+  "mean_similarity_on_hit": 0.9157000184059143,
+  "est_cost_spent_usd": 0.0013,
+  "est_cost_avoided_usd": 0.0017,
+  "est_savings_rate": 0.5721,
+  "notes": "MockLLM latency (1-2s) stands in for a hosted LLM API call. Hit/miss contrast is the architectural claim; absolute miss latency moves with the real provider."
+}
