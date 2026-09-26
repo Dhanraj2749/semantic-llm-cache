@@ -1,0 +1,150 @@
+# SemanticCache — LLM Response Caching Layer
+
+A FastAPI service that sits in front of any LLM API and serves
+**semantically similar** repeat queries from cache instead of paying for
+another inference call. Exact-match caches miss paraphrases
+("what is python" vs "what is python?"); this one embeds each prompt with
+`all-MiniLM-L6-v2` and returns the stored answer when cosine similarity
+clears a configurable threshold.
+
+Runs with **zero API keys** out of the box thanks to a mock LLM backend
+that simulates realistic latency (~1–2s) and cost.
+
+## Architecture
+
+```
+                    ┌─────────────────────────────────────────┐
+                    │              FastAPI service             │
+                    │                                         │
+  Client ──POST────▶│  /query                                 │
+  /query  {prompt}  │    │                                    │
+                    │    ▼                                    │
+                    │  SemanticCache.get(prompt)              │
+                    │    │ embed (MiniLM, 384-dim)            │
+                    │    ▼                                    │
+                    │  Redis: cosine scan over                │
+                    │  semcache:item:* embeddings             │
+                    │    │                                    │
+                    │    ├── HIT (>= threshold) ──▶ return    │
+                    │    │   cached response (~ms, $0)        │
+                    │    │                                    │
+                    │    └── MISS ──▶ LLM backend ──▶ store ─▶│──▶ return
+                    │                (mock 1-2s, or           │
+                    │                 OpenAI-compatible)      │
+                    │                                         │
+                    │  /analytics  hit rate · p50/p95 · $ saved│
+                    │  /health     redis + model status       │
+                    │  DELETE /cache  clear all entries       │
+                    └─────────────────────────────────────────┘
+                              │ Redis 7 (persistence vol)
+```
+
+## Quickstart
+
+```bash
+docker compose up --build
+```
+
+First build pulls a CPU torch (~200MB) and the embedding model (~90MB, cached in the image layer on rebuilds).
+
+```bash
+# Miss: goes to the (mock) LLM, ~1-2s
+curl -X POST localhost:8000/query -H 'Content-Type: application/json' \
+  -d '{"prompt": "what is python"}'
+
+# Hit: paraphrase served from cache in milliseconds
+curl -X POST localhost:8000/query -H 'Content-Type: application/json' \
+  -d '{"prompt": "what is python?"}'
+
+# Watch the economics
+curl localhost:8000/analytics
+curl localhost:8000/health
+curl -X DELETE localhost:8000/cache
+```
+
+Without Docker:
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+export REDIS_URL=redis://localhost:6379/0   # needs a local redis-server
+uvicorn app.main:app --reload
+python -m pytest tests/ -v
+```
+
+## Configuration
+
+| Env var | Default | What it does |
+|---|---|---|
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection string |
+| `SIMILARITY_THRESHOLD` | `0.92` | Cosine-similarity bar for a hit. Higher = fewer, safer hits |
+| `CACHE_TTL_SECONDS` | `3600` | Per-entry TTL |
+| `EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Sentence-transformers model |
+| `LLM_API_KEY` | *(unset)* | Set to use a real OpenAI-compatible endpoint instead of the mock |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | Base URL for the real backend |
+| `LLM_MODEL` | `gpt-4o-mini` | Model name for the real backend |
+| `MOCK_PRICE_PER_1K_TOKENS_USD` | `0.002` | Blended $/1K tokens for cost estimates |
+
+## How a request flows
+
+1. `POST /query` → `SemanticCache.get()` embeds the prompt and scans stored
+   embeddings (`app/cache.py`). Best cosine score ≥ threshold → hit.
+2. Hit: response returns in milliseconds with `cached: true`,
+   `similarity_score`, and the matched stored prompt recorded. `cost_avoided`
+   is estimated from token counts × the mock price.
+3. Miss: `LLMBackend.generate()` runs (`app/llm.py`), the pair is stored with
+   TTL via `SemanticCache.put()`, and the fresh answer returns with
+   `cached: false`.
+4. Every request is recorded by `Analytics` (`app/analytics.py`); `GET
+   /analytics` reports totals, hit rate, p50/p95 latency, and estimated
+   dollars saved vs. spent.
+
+## Resume bullets → code map
+
+| Resume bullet | Where it lives |
+|---|---|
+| Semantic caching proxy cutting inference cost/latency | `app/main.py` (`/query`), `app/cache.py` |
+| Embedding similarity matching, tunable threshold, TTL/invalidation | `app/cache.py` (`SIMILARITY_THRESHOLD`, `CACHE_TTL_SECONDS`, cosine scan) |
+| Analytics endpoint: hit rate, cost saved, latency distribution | `app/main.py` (`/analytics`), `app/analytics.py` |
+| Dockerized deployment | `Dockerfile`, `docker-compose.yml` |
+
+> The "~60% cost cut / ~2.5s → ~80ms" figures on the resume are targets from
+> local demo runs against the mock backend — re-measure in your own
+> environment before quoting them.
+
+## Pricing assumption
+
+Cost math uses a blended **$0.002 per 1K tokens** (input+output) and a ~4
+chars/token heuristic (`estimate_tokens`). Real providers price input/output
+separately and tokenize differently — override via
+`MOCK_PRICE_PER_1K_TOKENS_USD` and treat the dashboard as directional, not
+a bill.
+
+## Next steps / going deeper
+
+- **Vector index at scale.** The Python brute-force scan is O(n) per query.
+  Push it into the DB: RediSearch `VECTOR` fields (`FT.CREATE ... VECTOR HNSW`
+  + `KNN` search) or pgvector (`ivfflat`/`hnsw`). Threshold logic stays
+  identical; only candidate retrieval changes.
+- **Eval harness.** The threshold is currently a guess. Build a labeled set of
+  (prompt, paraphrase, unrelated) triples and measure precision/recall vs.
+  threshold — then the 0.92 default becomes a data-driven choice you can
+  defend.
+- **Cache warming.** Pre-populate from production query logs so day-one hit
+  rate isn't zero.
+- **Prompt normalization.** Lowercase/strip/whitespace-collapse before
+  embedding to catch trivial duplicates without spending a model call.
+- **Multi-replica analytics.** Move `Analytics` counters into Redis
+  (`INCR`, sorted sets for latency) so all replicas share one view.
+- **Smarter invalidation.** Version entries by model ID; a model upgrade
+  should invalidate stale answers, not serve them.
+
+## Interview talking points
+
+1. **Why semantic, not exact-match:** paraphrases are the common case in
+   real traffic; an exact cache leaves most of the savings on the table.
+2. **The threshold tradeoff:** higher threshold = higher precision, lower
+   hit rate (and recall). It's a business decision — a wrong cached answer
+   costs trust, so you tune it with an eval set, not vibes.
+3. **Where it breaks at scale:** O(n) scan per query; the answer is ANN
+   indexes (RediSearch/pgvector), and the threshold logic doesn't change.
