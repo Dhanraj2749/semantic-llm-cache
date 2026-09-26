@@ -1,0 +1,32 @@
+services:
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    volumes:
+      - redis-data:/data
+
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      SIMILARITY_THRESHOLD: "0.92"
+      CACHE_TTL_SECONDS: "3600"
+      EMBEDDING_MODEL: all-MiniLM-L6-v2
+      # LLM backend: leave unset to use the mock (no API key needed).
+      # LLM_API_KEY: ""
+      # LLM_BASE_URL: https://api.openai.com/v1
+      # LLM_MODEL: gpt-4o-mini
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis-data:
