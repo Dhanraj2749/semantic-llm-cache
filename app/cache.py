@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import time
+import re
 import uuid
 from array import array
 from dataclasses import dataclass
@@ -55,9 +56,27 @@ class CacheHit:
     prompt: str  # the stored prompt that matched
 
 
+def _tenant_ns(tenant: str) -> str:
+    """Validate a tenant id for use in Redis keys (no key injection)."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tenant or ""):
+        raise ValueError("invalid tenant id")
+    return tenant
+
+
 class SemanticCache:
-    INDEX_KEY = "semcache:index"      # Redis set of entry ids
-    ITEM_PREFIX = "semcache:item:"    # Redis hash per entry: prompt/response/embedding/ts
+    """Entries are namespaced per tenant: semcache:{tenant}:index / :item:{id}.
+
+    A lookup only ever scans its own tenant's index, so one tenant's cached
+    response can never be served to (or poisoned by) another tenant.
+    """
+
+    @staticmethod
+    def index_key(tenant: str = "default") -> str:
+        return f"semcache:{_tenant_ns(tenant)}:index"
+
+    @staticmethod
+    def item_prefix(tenant: str = "default") -> str:
+        return f"semcache:{_tenant_ns(tenant)}:item:"
 
     def __init__(
         self,
@@ -96,11 +115,11 @@ class SemanticCache:
             self._embedder = SentenceTransformer(model_name).encode
         return self._embedder(prompt)
 
-    def put(self, prompt: str, response: str) -> str:
+    def put(self, prompt: str, response: str, tenant: str = "default") -> str:
         """Store a prompt/response pair. Returns the entry id."""
         vec = self._embed(prompt)
         uid = uuid.uuid4().hex
-        key = self.ITEM_PREFIX + uid
+        key = self.item_prefix(tenant) + uid
         self.redis.hset(
             key,
             mapping={
@@ -111,18 +130,20 @@ class SemanticCache:
             },
         )
         self.redis.expire(key, self.ttl)
-        self.redis.sadd(self.INDEX_KEY, uid)
+        self.redis.sadd(self.index_key(tenant), uid)
         return uid
 
-    def get(self, prompt: str) -> Optional[CacheHit]:
+    def get(self, prompt: str, tenant: str = "default") -> Optional[CacheHit]:
         """Best-match lookup. Returns None on miss or when nothing clears the threshold."""
         query_vec = self._embed(prompt)
-        uids = self.redis.smembers(self.INDEX_KEY)
+        index_key = self.index_key(tenant)
+        prefix = self.item_prefix(tenant)
+        uids = self.redis.smembers(index_key)
         if not uids:
             return None
 
         keys = [
-            self.ITEM_PREFIX + (u.decode() if isinstance(u, bytes) else u)
+            prefix + (u.decode() if isinstance(u, bytes) else u)
             for u in uids
         ]
         pipe = self.redis.pipeline()
@@ -131,11 +152,18 @@ class SemanticCache:
 
         best: Optional[CacheHit] = None
         for key, data in zip(keys, pipe.execute()):
-            if not data:
-                # Hash TTL expired but the index entry lingered; prune it.
-                self.redis.srem(self.INDEX_KEY, key[len(self.ITEM_PREFIX):])
+            if not data or not {b"embedding", b"response", b"prompt"} <= data.keys():
+                # Expired or malformed entry; prune instead of crashing (F9).
+                self.redis.srem(index_key, key[len(prefix):])
                 continue
-            sim = cosine_similarity(query_vec, decode_embedding(data[b"embedding"]))
+            try:
+                vec = decode_embedding(data[b"embedding"])
+            except Exception:
+                self.redis.srem(index_key, key[len(prefix):])
+                continue
+            if len(vec) != len(query_vec):
+                continue
+            sim = cosine_similarity(query_vec, vec)
             if sim >= self.threshold and (best is None or sim > best.similarity):
                 best = CacheHit(
                     response=data[b"response"].decode(),
@@ -144,18 +172,20 @@ class SemanticCache:
                 )
         return best
 
-    def clear(self) -> int:
-        """Delete every entry. Returns the number removed."""
-        uids = self.redis.smembers(self.INDEX_KEY)
+    def clear(self, tenant: str = "default") -> int:
+        """Delete every entry for one tenant. Returns the number removed."""
+        index_key = self.index_key(tenant)
+        prefix = self.item_prefix(tenant)
+        uids = self.redis.smembers(index_key)
         keys = [
-            self.ITEM_PREFIX + (u.decode() if isinstance(u, bytes) else u)
+            prefix + (u.decode() if isinstance(u, bytes) else u)
             for u in uids
         ]
         removed = len(keys)
         if keys:
             self.redis.delete(*keys)
-        self.redis.delete(self.INDEX_KEY)
+        self.redis.delete(index_key)
         return removed
 
-    def size(self) -> int:
-        return self.redis.scard(self.INDEX_KEY)
+    def size(self, tenant: str = "default") -> int:
+        return self.redis.scard(self.index_key(tenant))

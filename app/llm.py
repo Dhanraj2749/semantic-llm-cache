@@ -83,13 +83,23 @@ class OpenAICompatibleLLM(LLMBackend):
         base_url: str = "https://api.openai.com/v1",
         model: str = "gpt-4o-mini",
     ) -> None:
+        # Never send the bearer key over plaintext http (except localhost dev).
+        from urllib.parse import urlparse
+
+        parsed = urlparse(base_url)
+        if parsed.scheme != "https" and parsed.hostname not in (
+            "localhost", "127.0.0.1", "::1",
+        ):
+            raise ValueError("LLM_BASE_URL must use https (http allowed for localhost only)")
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.max_tokens = int(os.getenv("LLM_MAX_TOKENS", "1024"))
 
     def generate(self, prompt: str) -> LLMResponse:
         payload = json.dumps(
-            {"model": self.model, "messages": [{"role": "user", "content": prompt}]}
+            {"model": self.model, "max_tokens": self.max_tokens,
+             "messages": [{"role": "user", "content": prompt}]}
         ).encode()
         req = urllib.request.Request(
             self.base_url + "/chat/completions",

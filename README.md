@@ -169,3 +169,27 @@ a bill.
    costs trust, so you tune it with an eval set, not vibes.
 3. **Where it breaks at scale:** O(n) scan per query; the answer is ANN
    indexes (RediSearch/pgvector), and the threshold logic doesn't change.
+
+## Security / threat model
+
+Audited 2026-12-27 (see `SECURITY_AUDIT.md`). Posture:
+
+- **Auth:** set `API_KEY` (single tenant) or `API_KEYS="tenant:key,..."`
+  (multi-tenant). Clients send `X-API-Key`; comparison is constant-time.
+  With no key configured auth is **disabled** — localhost demo only.
+- **Tenant isolation:** cache entries are namespaced per tenant
+  (`semcache:{tenant}:...`); a lookup only scans its own tenant, so cached
+  responses cannot leak across tenants or be poisoned cross-tenant.
+  Within a tenant, semantic hits still return another caller's stored
+  response for a similar prompt — do not cache sensitive/personal prompts,
+  and tune `SIMILARITY_THRESHOLD` per use case.
+- **Redis:** not published on the host in Compose; reachable only on the
+  compose network. Prompts/responses are stored in plaintext with a TTL —
+  treat Redis as sensitive data storage.
+- **Cost controls:** per-tenant rate limit (`RATE_LIMIT_PER_MINUTE`,
+  default 60) and `LLM_MAX_TOKENS` cap (default 1024). `LLM_BASE_URL`
+  must be https (http only for localhost) so the bearer key is not sent
+  in plaintext.
+- **Health endpoint** is intentionally public: it returns only
+  liveness/redis/model status, no prompt or analytics data. All other
+  endpoints require auth when keys are configured.

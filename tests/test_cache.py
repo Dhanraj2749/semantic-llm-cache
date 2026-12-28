@@ -116,9 +116,9 @@ def test_expired_entry_is_pruned_and_misses():
     cache = make_cache()
     uid = cache.put("what is python", "A programming language.")
     # Simulate the hash TTL firing while the index entry lingers.
-    del cache.redis.hashes[b"semcache:item:" + uid.encode()]
+    del cache.redis.hashes[b"semcache:default:item:" + uid.encode()]
     assert cache.get("what is python") is None
-    assert cache.redis.scard("semcache:index") == 0  # pruned
+    assert cache.redis.scard("semcache:default:index") == 0  # pruned
 
 
 def test_clear_removes_everything():

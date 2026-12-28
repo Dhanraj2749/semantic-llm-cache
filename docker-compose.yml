@@ -1,8 +1,8 @@
 services:
   redis:
     image: redis:7
-    ports:
-      - "6379:6379"
+    # No host port: Redis is reachable only on the compose network.
+    # Publishing 6379 unauthenticated exposed all cached prompts/responses.
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -10,23 +10,28 @@ services:
       retries: 5
     volumes:
       - redis-data:/data
+    security_opt:
+      - no-new-privileges:true
 
   app:
     build: .
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       REDIS_URL: redis://redis:6379/0
       SIMILARITY_THRESHOLD: "0.92"
       CACHE_TTL_SECONDS: "3600"
       EMBEDDING_MODEL: all-MiniLM-L6-v2
+      # Set API_KEY (or API_KEYS="tenant:key,...") before exposing beyond localhost.
+      API_KEY: ${API_KEY:-}
       # LLM backend: leave unset to use the mock (no API key needed).
-      # LLM_API_KEY: ""
       # LLM_BASE_URL: https://api.openai.com/v1
       # LLM_MODEL: gpt-4o-mini
     depends_on:
       redis:
         condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   redis-data:
